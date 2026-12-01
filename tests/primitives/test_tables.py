@@ -5,7 +5,6 @@ from math import prod
 import numpy as np
 import pytest
 
-import ren.montgomery as mont
 from ren.buffer import Buffer
 from ren.dtype import dtypes, to_np_dtype
 from ren.ring import RingSpec
@@ -213,42 +212,32 @@ def test_rescale_tables_non_quotient_metadata():
     tables = Tables("python")
     rt = tables.rescale(src_ring, dst_ring)
 
-    missing = np.iinfo(np.uint32).max
     np.testing.assert_array_equal(_read_buf(rt.removed_src_indices), [1, 3])
-    np.testing.assert_array_equal(_read_buf(rt.dst_src_indices), [missing, 0, 2])
+    added, *shared = _read_buf(rt.shared_src_indices)
+    assert added < len(src_ring.moduli)
+    assert _read_buf(rt.shared_scale_mont)[0] == 0
+    np.testing.assert_array_equal(shared, [0, 2])
 
-    added_prod = P0
-    expected_removed = [mont.context(src_ring.dtype, modulus).encode(added_prod) for modulus in (P2, P4)]
-    expected_dst = [mont.context(dst_ring.dtype, modulus).encode(added_prod) for modulus in dst_ring.moduli]
-    np.testing.assert_array_equal(_read_buf(rt.added_prod_removed_mont), expected_removed)
-    np.testing.assert_array_equal(_read_buf(rt.added_prod_dst_mont), expected_dst)
-
-
-def test_rescale_tables_quotient_added_prod_is_one():
-    src_ring = RingSpec(n=N, moduli=(P0, P1, P2, P3), dtype=dtypes.uint32)
-    dst_ring = RingSpec(n=N, moduli=(P0, P1), dtype=dtypes.uint32)
-
-    tables = Tables("python")
-    rt = tables.rescale(src_ring, dst_ring)
-
-    one_removed = [mont.context(src_ring.dtype, modulus).encode(1) for modulus in (P2, P3)]
-    one_dst = [mont.context(dst_ring.dtype, modulus).encode(1) for modulus in dst_ring.moduli]
-    np.testing.assert_array_equal(_read_buf(rt.added_prod_removed_mont), one_removed)
-    np.testing.assert_array_equal(_read_buf(rt.added_prod_dst_mont), one_dst)
+    assert rt.added_prod == P0
 
 
-def test_rescale_tables_reuse_base_change_buffers():
-    src_ring = RingSpec(n=N, moduli=(P1, P2, P3, P4), dtype=dtypes.uint32)
-    dst_ring = RingSpec(n=N, moduli=(P0, P1, P3), dtype=dtypes.uint32)
-    removed_ring = RingSpec(n=N, moduli=(P2, P4), dtype=src_ring.dtype)
-
-    tables = Tables("python")
-    rt = tables.rescale(src_ring, dst_ring)
-    bc = tables.base_change(removed_ring, dst_ring)
-
-    assert rt.inv_src is bc.inv_src
-    assert rt.mi_r2_scaled is bc.mi_r2_scaled
-    assert rt.prod_r2_scaled is bc.prod_r2_scaled
+@pytest.mark.parametrize("dst", [(P1, P3), (P0, P1, P3)])
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+def test_rescale_weights(dst, dtype):
+    src = (P1, P2, P3, P4)
+    rt = Tables("python").rescale(RingSpec(N, src, dtype), RingSpec(N, dst, dtype))
+    removed = (P2, P4)
+    a = prod(q for q in dst if q not in src)
+    b = prod(removed)
+    radix = 1 << (8 * dtype.itemsize)
+    assert rt.added_prod == a
+    for weight, p in zip(_read_buf(rt.partial_scale_mont), removed, strict=True):
+        assert int(weight) * (b // p) % p == a * radix % p
+    for weight, q in zip(_read_buf(rt.shared_scale_mont), dst, strict=True):
+        assert int(weight) * b % q == a * radix % q
+    for row, q in zip(_read_buf(rt.neg_inv_r2).reshape(len(dst), len(removed)), dst, strict=True):
+        for weight, p in zip(row, removed, strict=True):
+            assert int(weight) * p % q == -(radix**2) % q
 
 
 def test_conversion_table_view_with_63_bit_parent():

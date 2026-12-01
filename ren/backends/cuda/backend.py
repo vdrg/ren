@@ -585,30 +585,26 @@ class CUDABackend(Backend):
 
         n = src_ring.n
 
-        src_rt = self.tables.ring(src_ring)
         dst_rt = self.tables.ring(dst_ring)
         rescale_rt = self.tables.rescale(src_ring, dst_ring)
 
+        removed_rt = self.tables.ring(rescale_rt.removed_ring)
         args: list[Any] = [
             ctypes.c_void_p(),
             ctypes.c_void_p(),
             ctypes.c_ulonglong(n),
-            ctypes.c_void_p(int(src_rt.primes._buf)),
+            ctypes.c_void_p(int(removed_rt.primes._buf)),
             ctypes.c_void_p(int(dst_rt.primes._buf)),
-            ctypes.c_void_p(int(src_rt.mont_p_inv._buf)),
+            ctypes.c_void_p(int(removed_rt.mont_p_inv._buf)),
             ctypes.c_void_p(int(dst_rt.mont_p_inv._buf)),
+            ctypes.c_void_p(int(removed_rt.mont_r2._buf)),
             ctypes.c_void_p(int(rescale_rt.removed_src_indices._buf)),
-            ctypes.c_void_p(int(rescale_rt.dst_src_indices._buf)),
-            ctypes.c_void_p(int(rescale_rt.inv_src._buf)),
-            ctypes.c_void_p(int(rescale_rt.mi_r2_scaled._buf)),
-            ctypes.c_void_p(int(rescale_rt.prod_r2_scaled._buf)),
-            ctypes.c_void_p(int(rescale_rt.inv_prod_mont._buf)),
+            ctypes.c_void_p(int(rescale_rt.shared_src_indices._buf)),
+            ctypes.c_void_p(int(rescale_rt.partial_scale_mont._buf)),
+            ctypes.c_void_p(int(rescale_rt.shared_scale_mont._buf)),
+            ctypes.c_void_p(int(rescale_rt.neg_inv_r2._buf)),
+            ctypes.c_void_p(int(dst_rt.mont_r2._buf)),
         ]
-        if not dst_ring.is_quotient_of(src_ring):
-            args.extend([
-                ctypes.c_void_p(int(rescale_rt.added_prod_removed_mont._buf)),
-                ctypes.c_void_p(int(rescale_rt.added_prod_dst_mont._buf)),
-            ])
 
         grid, block = self._launch_dims(func, n)
         in_slot = self._get_input_slot(node.src[0])
@@ -659,7 +655,8 @@ class CUDABackend(Backend):
                 ctypes.c_ulonglong(n_coeffs),
                 ctypes.c_void_p(int(dst_rt.primes._buf)),
                 ctypes.c_void_p(int(dst_rt.mont_p_inv._buf)),
-                ctypes.c_void_p(int(bc.inv_src._buf)),
+                ctypes.c_void_p(int(dst_rt.mont_r2._buf)),
+                ctypes.c_void_p(int(bc.inv_src_mont._buf)),
                 ctypes.c_void_p(int(bc.mi_r2_scaled._buf)),
                 ctypes.c_void_p(int(bc.prod_r2_scaled._buf)),
             ]
@@ -679,8 +676,9 @@ class CUDABackend(Backend):
                 ctypes.c_void_p(int(dst_rt.primes._buf)),
                 ctypes.c_void_p(int(src_rt.mont_p_inv._buf)),
                 ctypes.c_void_p(int(dst_rt.mont_p_inv._buf)),
+                ctypes.c_void_p(int(src_rt.mont_r2._buf)),
                 ctypes.c_void_p(int(bc.dst_src_indices._buf)),
-                ctypes.c_void_p(int(bc.inv_src._buf)),
+                ctypes.c_void_p(int(bc.inv_src_mont._buf)),
                 ctypes.c_void_p(int(bc.mi_r2_scaled._buf)),
                 ctypes.c_void_p(int(bc.prod_r2_scaled._buf)),
             ]

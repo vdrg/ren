@@ -142,7 +142,7 @@ class BaseChange:
 
 @dataclass(slots=True, frozen=True)
 class _MontgomeryChangeHostTables:
-    inv_src: np.ndarray
+    inv_src_mont: np.ndarray
     mi_r2_scaled: np.ndarray
     prod_r2_scaled: np.ndarray
 
@@ -211,8 +211,9 @@ def _r2_scaled_rows(rows: tuple[tuple[int, ...], ...], moduli: tuple[int, ...], 
 @cache
 def _host_change_tables(src: tuple[int, ...], dst: tuple[int, ...], dtype: DType) -> _MontgomeryChangeHostTables:
     bc = _get_base_change(src, dst)
+    inv_src_mont = [(inv << (8 * dtype.itemsize)) % p for inv, p in zip(bc.inv_src, src, strict=True)]
     return _MontgomeryChangeHostTables(
-        inv_src=_readonly_array(np.array(bc.inv_src, dtype=to_np_dtype(dtype))),
+        inv_src_mont=_readonly_array(np.array(inv_src_mont, dtype=to_np_dtype(dtype))),
         mi_r2_scaled=_r2_scaled_rows(bc.mi_mod, dst, dtype=dtype),
         prod_r2_scaled=_r2_scaled_values(bc.prod_src_mod_dst, dst, dtype=dtype),
     )
@@ -246,17 +247,6 @@ def crt_precompute(moduli: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int,
         inverses[i] = pow(prod % moduli[i], -1, moduli[i])
 
     return tuple(partial_prods), tuple(inverses)
-
-
-@cache
-def _host_inv_prod_mont(src: tuple[int, ...], dst: tuple[int, ...], dtype: DType) -> np.ndarray:
-    vals: list[int] = []
-    for q in dst:
-        acc = 1
-        for p in src:
-            acc = (acc * pow(p, -1, q)) % q
-        vals.append(mont.context(dtype, q).encode(acc))
-    return _readonly_array(np.array(vals, dtype=to_np_dtype(dtype)))
 
 
 def _require_compatible_ring_tables(src: RingSpec, dst: RingSpec) -> None:
@@ -505,9 +495,9 @@ class BaseChangeTables:
         return _to_device(self.device, self._dst_src_indices_host, dtypes.uint32)
 
     @cached_property
-    def inv_src(self) -> Buffer:
+    def inv_src_mont(self) -> Buffer:
         host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
-        return _to_device(self.device, host.inv_src, self._dst.dtype)
+        return _to_device(self.device, host.inv_src_mont, self._dst.dtype)
 
     @cached_property
     def mi_r2_scaled(self) -> Buffer:
@@ -520,38 +510,31 @@ class BaseChangeTables:
         return _to_device(self.device, host.prod_r2_scaled, self._dst.dtype)
 
 
-@cache
-def _host_encoded_scalar(value: int, moduli: tuple[int, ...], dtype: DType) -> np.ndarray:
-    return _readonly_array(np.array([mont.context(dtype, modulus).encode(value % modulus) for modulus in moduli], dtype=to_np_dtype(dtype)))
-
-
 class RescaleTables:
     """Precomputed tables for rescale."""
 
     __slots__ = (
         "_device",
-        "_src",
         "_dst",
         "_removed_ring",
         "_added_prod",
         "_removed_src_indices_host",
-        "_dst_src_indices_host",
+        "_shared_src_indices_host",
         "__dict__",
     )
 
     def __init__(self, device: str, src: RingSpec, q_ring: RingSpec):
         self._device = device
-        self._src = src
         self._dst = q_ring
 
         dst_moduli = set(q_ring.moduli)
         src_indices = {modulus: idx for idx, modulus in enumerate(src.moduli)}
-        missing = np.iinfo(np.uint32).max
         removed_pairs = [(idx, modulus) for idx, modulus in enumerate(src.moduli) if modulus not in dst_moduli]
         removed_moduli = tuple(modulus for _, modulus in removed_pairs)
         self._removed_ring = RingSpec(n=src.n, moduli=removed_moduli, dtype=src.dtype)
         self._removed_src_indices_host = _readonly_array(np.array([idx for idx, _ in removed_pairs], dtype=np.uint32))
-        self._dst_src_indices_host = _readonly_array(np.array([src_indices.get(modulus, missing) for modulus in q_ring.moduli], dtype=np.uint32))
+        # At an added prime the shared scale is zero, so any valid source row contributes zero.
+        self._shared_src_indices_host = _readonly_array(np.array([src_indices.get(q, 0) for q in q_ring.moduli], dtype=np.uint32))
         src_moduli = set(src.moduli)
         added_prod = 1
         for modulus in q_ring.moduli:
@@ -568,40 +551,35 @@ class RescaleTables:
         """Product of destination primes that were not in the source basis. 1 when dst is a subset of src."""
         return self._added_prod
 
+    @property
+    def removed_ring(self) -> RingSpec:
+        return self._removed_ring
+
     @cached_property
     def removed_src_indices(self) -> Buffer:
         return _to_device(self.device, self._removed_src_indices_host, dtypes.uint32)
 
     @cached_property
-    def dst_src_indices(self) -> Buffer:
-        return _to_device(self.device, self._dst_src_indices_host, dtypes.uint32)
+    def shared_src_indices(self) -> Buffer:
+        return _to_device(self.device, self._shared_src_indices_host, dtypes.uint32)
 
     @cached_property
-    def added_prod_removed_mont(self) -> Buffer:
-        host = _host_encoded_scalar(self._added_prod, self._removed_ring.moduli, self._src.dtype)
-        return _to_device(self.device, host, self._src.dtype)
+    def partial_scale_mont(self) -> Buffer:
+        removed = self.removed_ring
+        radix = 1 << (8 * removed.dtype.itemsize)
+        values = [self.added_prod * pow(removed.q // p, -1, p) * radix % p for p in removed.moduli]
+        return _to_device(self.device, np.array(values, dtype=to_np_dtype(removed.dtype)), removed.dtype)
 
     @cached_property
-    def added_prod_dst_mont(self) -> Buffer:
-        host = _host_encoded_scalar(self._added_prod, self._dst.moduli, self._dst.dtype)
-        return _to_device(self.device, host, self._dst.dtype)
+    def shared_scale_mont(self) -> Buffer:
+        radix = 1 << (8 * self._dst.dtype.itemsize)
+        values = [self.added_prod * pow(self.removed_ring.q, -1, q) * radix % q for q in self._dst.moduli]
+        return _to_device(self.device, np.array(values, dtype=to_np_dtype(self._dst.dtype)), self._dst.dtype)
 
     @cached_property
-    def inv_src(self) -> Buffer:
-        return Tables(self.device).base_change(self._removed_ring, self._dst).inv_src
-
-    @property
-    def mi_r2_scaled(self) -> Buffer:
-        return Tables(self.device).base_change(self._removed_ring, self._dst).mi_r2_scaled
-
-    @property
-    def prod_r2_scaled(self) -> Buffer:
-        return Tables(self.device).base_change(self._removed_ring, self._dst).prod_r2_scaled
-
-    @cached_property
-    def inv_prod_mont(self) -> Buffer:
-        host = _host_inv_prod_mont(self._removed_ring.moduli, self._dst.moduli, self._dst.dtype)
-        return _to_device(self.device, host, self._dst.dtype)
+    def neg_inv_r2(self) -> Buffer:
+        rows = tuple(tuple(-pow(p, -1, q) for p in self.removed_ring.moduli) for q in self._dst.moduli)
+        return _to_device(self.device, _r2_scaled_rows(rows, self._dst.moduli, dtype=self._dst.dtype), self._dst.dtype)
 
 
 def _tree_node_type(dtype: DType) -> type[ctypes.Structure]:

@@ -590,6 +590,32 @@ def test_rescale_single_prime_rounding_boundaries(dtype, remove_from_front: bool
     assert source.rescale(target_moduli).tolist() == expected
 
 
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+@pytest.mark.parametrize("target", [(2, 3), (2, 4), (4, 5)])
+def test_rescale_multi_prime_rounding_boundary(dtype, target):
+    full = _ring(4, [29 if dtype is dtypes.uint32 else 60] * 6, dtype=dtype)
+    src = full[:4]
+    dst = RingSpec(4, tuple(full.moduli[i] for i in target), dtype)
+    # Consecutive integers on each side of the first positive and negative half-step.
+    half = src.q // (2 * dst.q)
+    values = [half, half + 1, -half, -half - 1]
+    expected = [((2 * x * dst.q + src.q) // (2 * src.q)) % dst.q for x in values]
+    assert Poly(values, src).ntt().rescale(dst.moduli).intt().tolist() == expected
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+@pytest.mark.parametrize("residue", [Residue.BALANCED, Residue.NONNEGATIVE])
+def test_lift_at_representative_boundaries(dtype, residue):
+    full = _ring(8, [29 if dtype is dtypes.uint32 else 60] * 5, dtype=dtype)
+    src = full[:3]
+    half = src.q // 2
+    values = [0, 1, half - 1, half, half + 1, half + 2, src.q - 2, src.q - 1]
+    source = Poly(values, src).ntt()
+    for dst in (full, RingSpec(8, (full.moduli[-1], *src.moduli), dtype)):
+        expected = [(x - src.q if residue is Residue.BALANCED and x > half else x) % dst.q for x in values]
+        assert source.lift_to_ring(dst, residue).intt().tolist() == expected
+
+
 @pytest.mark.parametrize("n", RING_DEGREES)
 def test_rescale_non_contiguous_subset(n: int):
     ring = mixed_prime_ring(n)

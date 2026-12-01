@@ -165,8 +165,7 @@ def _rns_prefix_extend_kernel_name(dtype: DType, num_old: int, num_new: int, res
 def _rescale_kernel_name(src_ring: RingSpec, dst_ring: RingSpec) -> str:
     dst_moduli = set(dst_ring.moduli)
     num_removed = sum(1 for modulus in src_ring.moduli if modulus not in dst_moduli)
-    kernel_name = "ren_rescale_quotient" if dst_ring.is_quotient_of(src_ring) else "ren_rescale_mixed"
-    return _tpl(kernel_name, src_ring.dtype.name, f"{num_removed}ULL", f"{len(dst_ring.moduli)}ULL")
+    return _tpl("ren_rescale", src_ring.dtype.name, f"{num_removed}ULL", f"{len(dst_ring.moduli)}ULL")
 
 
 def _to_rns_kernel_name(dtype: DType, limb_count: int) -> str:

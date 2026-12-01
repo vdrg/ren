@@ -28,17 +28,6 @@ enum class RenResidueMode {
   Nonnegative,
 };
 
-// Nonnegative mode: acc_float is the sum of t_i/p_i and is always >= 0 for the
-// lift paths that use this helper, so the plain (long long) cast is equivalent
-// to floor() and keeps the correction from overshooting into negatives.
-template <RenResidueMode Mode>
-__device__ __host__ __forceinline__ long long
-ren_residue_correction(double acc_float) {
-  if constexpr (Mode == RenResidueMode::Nonnegative)
-    return (long long)acc_float;
-  return llround(acc_float);
-}
-
 // Basic same-modulus arithmetic on already-reduced residues.
 template <typename T>
 __device__ __host__ __forceinline__ T ren_mod_add(T a, T b, T p) {
@@ -106,16 +95,74 @@ __device__ __host__ __forceinline__ T ren_mont_mul(T a, T b, T p, T p_inv) {
   return ren_mod_reduce(ren_mont_mul_lazy(a, b, p, p_inv), p);
 }
 
+// Split the sum of one radix digit from each t_i/p_i into whole and fractional
+// parts. The unprocessed tails add strictly less than Count last-place units.
+template <typename T, unsigned int Count> struct RenCrtColumn {
+  T fraction;
+  unsigned int whole = 0;
+
+  __device__ __host__ __forceinline__ void add(T digit) {
+    fraction += digit;
+    whole += fraction < digit;
+  }
+
+  __device__ __host__ __forceinline__ bool may_carry() const {
+    return fraction > T(0) - T(Count);
+  }
+};
+
+// Decide whether the trailing fractions sum to at least needed. Their odd,
+// coprime denominators preclude equality at a positive integer.
+template <typename T, unsigned int Count>
+__device__ __host__ __noinline__ bool
+ren_crt_carry(const T (&remainders)[Count], const T *primes, const T *p_inv,
+              const T *r2, T needed) {
+  T rem[Count];
+  for (unsigned int i = 0; i < Count; ++i)
+    rem[i] = remainders[i];
+  for (;;) {
+    RenCrtColumn<T, Count> col{};
+    for (unsigned int i = 0; i < Count; ++i) {
+      rem[i] = ren_mont_mul(rem[i], r2[i], primes[i], p_inv[i]);
+      col.add(rem[i] * p_inv[i]);
+    }
+    if (col.whole >= needed)
+      return true;
+    if (col.whole + 1 < needed || !col.may_carry())
+      return false;
+    needed = T(0) - col.fraction;
+  }
+}
+
+// Decode the Montgomery partials in place. Return sum_i t_i/p_i rounded
+// to the nearest integer for balanced residues or down for nonnegative residues.
+// For radix R and r = R*t mod p, digit*p + r = R*t. Thus the low word
+// of r*(-1/p) is the first radix digit of t/p, and r is its remainder.
+template <RenResidueMode Mode, typename T, unsigned int Count>
+__device__ __host__ __forceinline__ unsigned int
+ren_decode_crt_partials(T (&partials)[Count], const T *primes, const T *p_inv,
+                        const T *r2) {
+  constexpr T bias =
+      Mode == RenResidueMode::Balanced ? T(1) << (RenWord<T>::bits - 1) : 0;
+  RenCrtColumn<T, Count> col{bias};
+  for (unsigned int i = 0; i < Count; ++i)
+    col.add(partials[i] * p_inv[i]);
+  const bool carry = col.may_carry() && ren_crt_carry(partials, primes, p_inv,
+                                                      r2, T(0) - col.fraction);
+  for (unsigned int i = 0; i < Count; ++i)
+    partials[i] = ren_mont_mul_lazy(partials[i], T(1), primes[i], p_inv[i]);
+  return col.whole + carry;
+}
+
 template <typename T, unsigned long long NUM_PARTIALS>
-__device__ __forceinline__ T
-ren_lift_partials_approx(const unsigned long long (&partials)[NUM_PARTIALS],
-                         T q, T pinv_q, const T *mi_r2_scaled_row) {
+__device__ __forceinline__ T ren_mont_dot(const T (&partials)[NUM_PARTIALS],
+                                          T q, T pinv_q, const T *weights,
+                                          typename RenWord<T>::wide_t z) {
   using Wide = typename RenWord<T>::wide_t;
   constexpr unsigned int bits = RenWord<T>::bits;
-  // Keep the sum of products below q*R so one Montgomery reduction finishes the lift.
-  Wide z = 0;
+  // Starting at z < q*R, subtract q*R as needed to finish with one Montgomery reduction.
   for (unsigned long long src_idx = 0; src_idx < NUM_PARTIALS; ++src_idx) {
-    z += (Wide)(T)partials[src_idx] * (Wide)__ldg(&mi_r2_scaled_row[src_idx]);
+    z += (Wide)partials[src_idx] * (Wide)__ldg(&weights[src_idx]);
     if ((T)(z >> bits) >= q)
       z -= (Wide)q << bits;
   }
@@ -125,11 +172,10 @@ ren_lift_partials_approx(const unsigned long long (&partials)[NUM_PARTIALS],
 
 template <typename T, unsigned long long NUM_PARTIALS>
 __device__ __forceinline__ T ren_lift_partials_exact(
-    const unsigned long long (&partials)[NUM_PARTIALS], long long correction,
-    T q, T pinv_q, const T *mi_r2_scaled_row, T prod_r2_scaled) {
-  const T acc = ren_lift_partials_approx<T, NUM_PARTIALS>(partials, q, pinv_q,
-                                                          mi_r2_scaled_row);
-  const T correction_mod = ren_mont_mul(
-      prod_r2_scaled, (T)((unsigned long long)correction), q, pinv_q);
+    const T (&partials)[NUM_PARTIALS], unsigned int correction, T q, T pinv_q,
+    const T *mi_r2_scaled_row, T prod_r2_scaled) {
+  const T acc = ren_mont_dot(partials, q, pinv_q, mi_r2_scaled_row, 0);
+  const T correction_mod =
+      ren_mont_mul(prod_r2_scaled, (T)correction, q, pinv_q);
   return ren_mod_sub(acc, correction_mod, q);
 }

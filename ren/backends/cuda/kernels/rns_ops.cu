@@ -190,19 +190,18 @@ ren_from_rns_limbs(const T *__restrict__ src, unsigned int *__restrict__ dst,
  * @param n number of coefficients in the polynomial.
  * @param primes_all all output primes, with the old basis as a prefix.
  * @param p_inv_all Montgomery reduction constants for primes_all.
- * @param inv_src m_i^{-1} mod p_i in normal form for the old basis.
+ * @param r2 squared Montgomery radix modulo each output prime.
+ * @param inv_src_mont m_i^{-1} mod p_i in Montgomery form for the old basis.
  * @param mi_r2_scaled (m_i mod q_j) * R^2 mod q_j, laid out as [new_prime][old_idx].
  * @param prod_r2_scaled (m mod q_j) * R^2 mod q_j for the residue correction term.
  */
 template <typename T, unsigned long long NumOld, unsigned long long NumNew,
           RenResidueMode Mode>
-__global__ void ren_rns_prefix_extend(const T *__restrict__ src,
-                                      T *__restrict__ dst, unsigned long long n,
-                                      const T *__restrict__ primes_all,
-                                      const T *__restrict__ p_inv_all,
-                                      const T *__restrict__ inv_src,
-                                      const T *__restrict__ mi_r2_scaled,
-                                      const T *__restrict__ prod_r2_scaled) {
+__global__ void ren_rns_prefix_extend(
+    const T *__restrict__ src, T *__restrict__ dst, unsigned long long n,
+    const T *__restrict__ primes_all, const T *__restrict__ p_inv_all,
+    const T *__restrict__ r2, const T *__restrict__ inv_src_mont,
+    const T *__restrict__ mi_r2_scaled, const T *__restrict__ prod_r2_scaled) {
   static_assert(NumOld > 0, "NumOld must be positive");
   static_assert(NumNew > NumOld,
                 "NumNew must exceed NumOld for prefix extension");
@@ -227,8 +226,7 @@ __global__ void ren_rns_prefix_extend(const T *__restrict__ src,
 
   const T pinv_q = __ldg(&p_inv_all[p_idx]);
 
-  T acc = 0;
-  double acc_float = 0.0;
+  T partials[NumOld];
   for (unsigned long long old_idx = 0; old_idx < NumOld; ++old_idx) {
     const T p_old = __ldg(&primes_all[old_idx]);
     const T pinv_old = __ldg(&p_inv_all[old_idx]);
@@ -238,18 +236,13 @@ __global__ void ren_rns_prefix_extend(const T *__restrict__ src,
     assert((unsigned long long)a_i < (unsigned long long)p_old);
 #endif
 
-    const T t_i = ren_mont_mul(a_i, __ldg(&inv_src[old_idx]), p_old, pinv_old);
-    const T term = ren_mont_mul(
-        t_i, __ldg(&mi_r2_scaled[p_idx * NumOld + old_idx]), q, pinv_q);
-    acc = ren_mod_add(acc, term, q);
-    acc_float += (double)t_i / (double)p_old;
+    partials[old_idx] =
+        ren_mont_mul(a_i, __ldg(&inv_src_mont[old_idx]), p_old, pinv_old);
   }
 
-  // When this kernel is used to perform the mod-raise part of a bootstrap, errors introduced by floating point are insignificant.
-  // If mod-eval is designed to be accurate on [-K, K], then it will be accurate on a very slightly larger interval.
-  const long long correction = ren_residue_correction<Mode>(acc_float);
-  const T correction_mod =
-      ren_mont_mul(__ldg(&prod_r2_scaled[p_idx]),
-                   (T)((unsigned long long)correction), q, pinv_q);
-  dst[gid] = ren_mod_sub(acc, correction_mod, q);
+  const unsigned int correction =
+      ren_decode_crt_partials<Mode>(partials, primes_all, p_inv_all, r2);
+  dst[gid] = ren_lift_partials_exact<T, NumOld>(partials, correction, q, pinv_q,
+                                                &mi_r2_scaled[p_idx * NumOld],
+                                                __ldg(&prod_r2_scaled[p_idx]));
 }
