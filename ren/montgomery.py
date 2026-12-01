@@ -192,6 +192,8 @@ class Montgomery:
     def encode(self, values: ArrayLike) -> np.ndarray: ...
 
     def encode(self, values: Scalar | ArrayLike) -> np.ndarray | int:
+        if isinstance(values, (int, np.integer)):
+            return int(values) * self.radix % self.modulus
         vw = self._reduce(values)
         q = np.asarray(self.modulus, dtype=np.uint64)
         if self.word_bits == 64:

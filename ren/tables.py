@@ -211,7 +211,7 @@ def _r2_scaled_rows(rows: tuple[tuple[int, ...], ...], moduli: tuple[int, ...], 
 @cache
 def _host_change_tables(src: tuple[int, ...], dst: tuple[int, ...], dtype: DType) -> _MontgomeryChangeHostTables:
     bc = _get_base_change(src, dst)
-    inv_src_mont = [(inv << (8 * dtype.itemsize)) % p for inv, p in zip(bc.inv_src, src, strict=True)]
+    inv_src_mont = [mont.context(dtype, p).encode(inv) for inv, p in zip(bc.inv_src, src, strict=True)]
     return _MontgomeryChangeHostTables(
         inv_src_mont=_readonly_array(np.array(inv_src_mont, dtype=to_np_dtype(dtype))),
         mi_r2_scaled=_r2_scaled_rows(bc.mi_mod, dst, dtype=dtype),
@@ -566,14 +566,12 @@ class RescaleTables:
     @cached_property
     def partial_scale_mont(self) -> Buffer:
         removed = self.removed_ring
-        radix = 1 << (8 * removed.dtype.itemsize)
-        values = [self.added_prod * pow(removed.q // p, -1, p) * radix % p for p in removed.moduli]
+        values = [mont.context(removed.dtype, p).encode(self.added_prod * pow(removed.q // p, -1, p)) for p in removed.moduli]
         return _to_device(self.device, np.array(values, dtype=to_np_dtype(removed.dtype)), removed.dtype)
 
     @cached_property
     def shared_scale_mont(self) -> Buffer:
-        radix = 1 << (8 * self._dst.dtype.itemsize)
-        values = [self.added_prod * pow(self.removed_ring.q, -1, q) * radix % q for q in self._dst.moduli]
+        values = [mont.context(self._dst.dtype, q).encode(self.added_prod * pow(self.removed_ring.q, -1, q)) for q in self._dst.moduli]
         return _to_device(self.device, np.array(values, dtype=to_np_dtype(self._dst.dtype)), self._dst.dtype)
 
     @cached_property

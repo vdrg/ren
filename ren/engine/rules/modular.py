@@ -48,7 +48,7 @@ def lower_modular(kernel: KernelSpec) -> Node:
 
     # Match the original operands so their reductions are still visible.
     expand = rules([
-        (pat.c.const(), lambda c: table(tuple(c.arg * ctx.radix % ctx.modulus for ctx in contexts))),
+        (pat.c.const(), lambda c: table(tuple(ctx.encode(c.arg) for ctx in contexts))),
         (pat.x({Op.AFTER, Op.LOAD, Op.MOD_REDUCE}), reduced),
         (pat.a + pat.b, lambda a, b: mod_add(reduced(a), reduced(b), p)),
         (pat.a - pat.b, lambda a, b: mod_sub(reduced(a), reduced(b), p)),

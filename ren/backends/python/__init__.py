@@ -207,7 +207,7 @@ class PythonBackend(Backend):
         shared_scales = rt.shared_scale_mont.as_typed_buffer()
         for i, (q, src_idx) in enumerate(zip(dst_ring.moduli, rt.shared_src_indices.as_typed_buffer(), strict=True)):
             mp = mont.context(dst_ring.dtype, q)
-            rank_mont = np.array([k * mp.radix % q for k in range(len(partials) + 1)], dtype=dst.dtype)
+            rank_mont = np.array([mp.encode(k) for k in range(len(partials) + 1)], dtype=dst.dtype)
             value = rank_mont[rank]
             if scale_mont := int(shared_scales[i]):
                 value = mp.add(value, mp.mul(src[src_idx], scale_mont))
